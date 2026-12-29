@@ -17,6 +17,10 @@ const COLOR_TEXT: string = '#F0F0F0';
 const COLOR_SUBTEXT: string = '#8F8F8F';
 const COLOR_ACCENT: string = '#FF7043';
 
+interface FileOpenRequest {
+  index: number;
+}
+
 class PlayItem {
   name: string;
   uri: string;
@@ -81,6 +85,7 @@ struct Index {
 
   private controller: PlayerController = new PlayerController();
   private videoController: XComponentController = new XComponentController();
+  private pendingOpen: FileOpenRequest | null = null;
   private currentFile: fs.File | null = null;
   // 上一个片源的 fd 不能在新 open 刚受理时就关：op_open/op_stop 都是异步投递，
   // demux 线程可能还在读它。等新片源 OPENED、或收到 STOPPED 后再关。
@@ -137,7 +142,7 @@ struct Index {
       this.displayMs = positionMs;
     };
     this.controller.onCompleted = (): void => {
-      this.playNext();
+      if (this.pendingOpen === null) this.playNext();
     };
     this.controller.onError = (message: string): void => {
       this.closePendingFile();
@@ -163,6 +168,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.pendingOpen = null;
     this.cancelHide();
     this.clearLongPressTimer();
     this.clearRefreshTimer();
@@ -864,6 +870,7 @@ struct Index {
   }
 
   private stopPlayback(): void {
+    this.pendingOpen = null;
     if (!this.initialized) return;
     this.controller.stop();
     this.playing = false;
@@ -1007,36 +1014,49 @@ struct Index {
 
   private async playIndex(index: number): Promise<void> {
     if (index < 0 || index >= this.playlist.length) return;
-    const item = this.playlist[index];
+    const item: PlayItem = this.playlist[index];
+    const request: FileOpenRequest = { index: index };
+    this.pendingOpen = request;
 
-    let file: fs.File | null = null;
+    let file: fs.File;
     try {
-      file = fs.openSync(item.uri, fs.OpenMode.READ_ONLY);
+      file = await fs.open(item.uri, fs.OpenMode.READ_ONLY);
     } catch (err) {
+      if (this.pendingOpen !== request) return;
+      this.pendingOpen = null;
       this.showErrorMsg('无法读取文件：' + this.errorText(err as BusinessError));
       return;
     }
-    if (file === null) return;
 
-    this.opening = true;
-    // fd 打开时 path 只是扩展名提示，传文件名比传 URI 更干净
-    const result = this.controller.open(item.name, file.fd);
-    if (result !== 0) {
-      this.opening = false;
-      try {
-        fs.closeSync(file);
-      } catch (err) {
-        const error = err as BusinessError;
-        console.error('close fd failed: ' + error.message);
+    let accepted: boolean = false;
+    try {
+      // 等待文件期间可能已切换片源、停止播放或退出页面。
+      if (this.pendingOpen !== request) return;
+      this.pendingOpen = null;
+      // fd 打开时 path 只是扩展名提示，传文件名比传 URI 更干净
+      const result: number = this.controller.open(item.name, file.fd);
+      if (result !== 0) {
+        this.opening = false;
+        this.showErrorMsg('打开失败：' + this.openErrorText(result));
+        return;
       }
-      this.showErrorMsg('打开失败：' + this.openErrorText(result));
-      return;
+      accepted = true;
+    } finally {
+      if (!accepted) {
+        try {
+          await fs.close(file);
+        } catch (err) {
+          const error = err as BusinessError;
+          console.error('close fd failed: ' + error.message);
+        }
+      }
     }
 
+    this.opening = true;
     // op_open 只是受理，还没真正切换；旧 fd 等新片源 OPENED 后再关
     this.deferCloseCurrentFile();
     this.currentFile = file;
-    this.currentIndex = index;
+    this.currentIndex = request.index;
     this.mediaName = item.name;
     this.displayMs = 0;
     this.durationMs = 0;
@@ -1049,6 +1069,7 @@ struct Index {
       this.showErrorMsg('不支持的链接格式，请使用 RTMP/HTTP/HTTPS。');
       return;
     }
+    this.pendingOpen = null;
     this.showUrlDialog = false;
     this.opening = true;
 
@@ -1070,14 +1091,16 @@ struct Index {
   private playNext(): void {
     if (this.isStream || this.playlist.length === 0) return;
     const count = this.playlist.length;
-    const next = this.currentIndex < 0 ? 0 : (this.currentIndex + 1) % count;
+    const index: number = this.pendingOpen?.index ?? this.currentIndex;
+    const next = index < 0 ? 0 : (index + 1) % count;
     this.playIndex(next);
   }
 
   private playPrev(): void {
     if (this.isStream || this.playlist.length === 0) return;
     const count = this.playlist.length;
-    const prev = this.currentIndex < 0 ? count - 1 : (this.currentIndex - 1 + count) % count;
+    const index: number = this.pendingOpen?.index ?? this.currentIndex;
+    const prev = index < 0 ? count - 1 : (index - 1 + count) % count;
     this.playIndex(prev);
   }
 
@@ -1087,6 +1110,13 @@ struct Index {
     next.splice(index, 1);
     this.playlist = next;
 
+    if (this.pendingOpen !== null) {
+      if (index === this.pendingOpen.index) {
+        this.pendingOpen = null;
+      } else if (index < this.pendingOpen.index) {
+        this.pendingOpen.index--;
+      }
+    }
     if (index < this.currentIndex) {
       this.currentIndex = this.currentIndex - 1;
     } else if (index === this.currentIndex) {
